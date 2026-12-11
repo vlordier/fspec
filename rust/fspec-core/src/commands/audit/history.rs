@@ -20,12 +20,15 @@
 //! one `git log --first-parent --name-only` for every path's commits and one
 //! `git cat-file --batch` for every file version — and the line diff
 //! ([`super::carry::line_diff`], Myers) is computed in-process. Every answer
-//! is read once per run.
+//! is read once per run. A mapping whose implementation file lives outside
+//! this repository (a sibling checkout, e.g. `../furia-builder/...`) is
+//! unverifiable in the same way: git cannot read `<commit>:../...` from this
+//! repository, so the checks treat it like a mapping that is not committed.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 
@@ -54,6 +57,29 @@ pub(crate) struct Mapping<'a> {
     pub(crate) test_file: &'a str,
     pub(crate) impl_file: &'a str,
     pub(crate) lines: &'a [i64],
+}
+
+/// Whether `path`, relative to the project root, escapes the working tree:
+/// a sibling checkout's file (`../furia-builder/src/lib.rs`) or an absolute
+/// path. Feeding `<commit>:<path>` to this repository's `git cat-file` is
+/// fatal ("outside repository") and kills the batch process, so the history
+/// checks treat these as unverifiable instead of asking git.
+fn escapes_project_root(path: &str) -> bool {
+    let mut depth = 0_i32;
+    for component in Path::new(path).components() {
+        match component {
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            Component::RootDir | Component::Prefix(_) => return true,
+            Component::CurDir => {}
+        }
+    }
+    false
 }
 
 /// Answers keyed by (commit, path).
@@ -170,6 +196,12 @@ impl History {
                     .to_string(),
             ));
         }
+        if escapes_project_root(mapping.impl_file) {
+            return Ok(Verified::Unverified(format!(
+                "the implementation file {} is outside this repository, so git cannot show that its lines did not move",
+                mapping.impl_file
+            )));
+        }
         let Some(commit) = self.linking_commit(project_root, coverage_file, mapping)? else {
             return Ok(Verified::Unverified(
                 "the mapping is not committed, so git cannot show that its lines did not move"
@@ -211,6 +243,12 @@ impl History {
                 "the project is not a git working tree, so git cannot show how its lines moved"
                     .to_string(),
             ));
+        }
+        if escapes_project_root(mapping.impl_file) {
+            return Ok(Carried::Reported(format!(
+                "the implementation file {} is outside this repository, so git cannot show how its lines moved",
+                mapping.impl_file
+            )));
         }
         let Some(commit) = self.linking_commit(project_root, coverage_file, mapping)? else {
             return Ok(Carried::Reported(
@@ -256,6 +294,9 @@ impl History {
         current: &[&str],
     ) -> Result<Option<Carried>, FspecCoreError> {
         if !project_root.join(".git").exists() {
+            return Ok(None);
+        }
+        if escapes_project_root(mapping.impl_file) {
             return Ok(None);
         }
         // A file whose last commit is no newer than the coverage file's
